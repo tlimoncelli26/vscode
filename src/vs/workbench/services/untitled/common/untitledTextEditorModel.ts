@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ISaveOptions } from '../../../common/editor.js';
+import { ISaveOptions, UntitledTextEditorOrigin } from '../../../common/editor.js';
 import { BaseTextEditorModel } from '../../../common/editor/textEditorModel.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
@@ -55,6 +55,11 @@ export interface IUntitledTextEditorModel extends ITextEditorModel, ILanguageSup
 	 * Whether this model has an explicit language or not.
 	 */
 	readonly hasLanguageSetExplicitly: boolean;
+
+	/**
+	 * Where the untitled editor was created from. Only used for telemetry.
+	 */
+	readonly origin?: UntitledTextEditorOrigin;
 
 	/**
 	 * Sets the encoding to use for this untitled model.
@@ -141,6 +146,7 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 		private readonly initialValue: string | undefined,
 		private preferredLanguageId: string | undefined,
 		private preferredEncoding: string | undefined,
+		readonly origin: UntitledTextEditorOrigin | undefined,
 		@ILanguageService languageService: ILanguageService,
 		@IModelService modelService: IModelService,
 		@IWorkingCopyBackupService private readonly workingCopyBackupService: IWorkingCopyBackupService,
@@ -154,7 +160,8 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 	) {
 		super(modelService, languageService, languageDetectionService, accessibilityService);
 
-		this.dirty = this.hasAssociatedFilePath || !!this.initialValue;
+		this.dirtyWhenEmpty = this.hasAssociatedFilePath && this.textResourceConfigurationService.getValue(this.resource, 'workbench.editor.untitled.dirtyWhenEmpty') !== false;
+		this.dirty = this.dirtyWhenEmpty || !!this.initialValue;
 
 		// Make known to working copy service
 		this._register(this.workingCopyService.registerWorkingCopy(this));
@@ -249,6 +256,7 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 
 	//#region Dirty
 
+	private readonly dirtyWhenEmpty: boolean;
 	private dirty: boolean;
 
 	isDirty(): boolean {
@@ -325,6 +333,9 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 	private ignoreDirtyOnModelContentChange = false;
 
 	override async resolve(): Promise<void> {
+		if (this.isDisposed()) {
+			return;
+		}
 
 		// Create text editor model if not yet done
 		let createdUntitledModel = false;
@@ -346,6 +357,9 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 			// to create the text factory to respect encodings
 			// accordingly.
 			const untitledContentsFactory = await createTextBufferFactoryFromStream(await this.textFileService.getDecodedStream(this.resource, untitledContents, { encoding: UTF8 }));
+			if (this.isDisposed()) {
+				return;
+			}
 
 			this.createTextEditorModel(untitledContentsFactory, this.resource, this.preferredLanguageId);
 			createdUntitledModel = true;
@@ -371,8 +385,8 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 				this.updateNameFromFirstLine(textEditorModel);
 			}
 
-			// Untitled associated to file path are dirty right away as well as untitled with content
-			this.setDirty(this.hasAssociatedFilePath || !!hasBackup || !!this.initialValue);
+			// Backups and initial content remain dirty regardless of the empty-file setting.
+			this.setDirty(this.dirtyWhenEmpty || hasBackup || !!this.initialValue);
 
 			// If we have initial contents, make sure to emit this
 			// as the appropiate events to the outside.
@@ -398,9 +412,8 @@ export class UntitledTextEditorModel extends BaseTextEditorModel implements IUnt
 	private onModelContentChanged(textEditorModel: ITextModel, e: IModelContentChangedEvent): void {
 		if (!this.ignoreDirtyOnModelContentChange) {
 
-			// mark the untitled text editor as non-dirty once its content becomes empty and we do
-			// not have an associated path set. we never want dirty indicator in that case.
-			if (!this.hasAssociatedFilePath && textEditorModel.getLineCount() === 1 && textEditorModel.getLineLength(1) === 0) {
+			// Mark empty untitled editors as non-dirty unless their associated path requires saving.
+			if (!this.dirtyWhenEmpty && textEditorModel.getLineCount() === 1 && textEditorModel.getLineLength(1) === 0) {
 				this.setDirty(false);
 			}
 
